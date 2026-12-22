@@ -1,7 +1,6 @@
-"""JIT module generation for the SM90 FP4 MegaMoE paths and the SM120 MXFP4 x MXFP8 nosync MegaMoE
-(the ``flashinfer.moe_ep`` backend ``sm120_mxfp4_mxfp8_bf16_nosync``).
+"""JIT module generation for SM90 FP4 and SM120 nosync and adaptive MegaMoE.
 
-The kernel resolves its shared-memory layout, task schedule and dispatch
+The SM90 kernel resolves its shared-memory layout, task schedule and dispatch
 protocol at compile time, so one module is built per (shape, plan) pair. The
 plan is chosen in ``flashinfer.megamoe.heuristics`` and rendered into
 ``megamoe_sm90_nvfp4_config.inc`` here.
@@ -448,4 +447,67 @@ def gen_megamoe_sm120_gin_session_module(wide: bool = False) -> JitSpec:
         extra_cuda_cflags=["-std=c++17", *world_flags, *sm120a_nvcc_flags],
         extra_ldflags=[str(library), f"-Wl,-rpath,{library.parent}"],
         extra_include_paths=[include, jit_env.FLASHINFER_CSRC_DIR],
+    )
+
+
+def gen_megamoe_sm120_adaptive_gin_module() -> JitSpec:
+    """Query the communicator before compiling transport-specific schedules."""
+    include, library = _sm120_nccl()
+    return gen_jit_spec(
+        "megamoe_sm120_adaptive_gin",
+        [_csrc_dir() / "sm120_adaptive" / "gin.cu"],
+        extra_cuda_cflags=["-std=c++20", *sm120a_nvcc_flags],
+        extra_ldflags=[str(library), f"-Wl,-rpath,{library.parent}"],
+        extra_include_paths=[include, jit_env.FLASHINFER_CSRC_DIR],
+    )
+
+
+def gen_megamoe_sm120_adaptive_module(
+    world_size: int,
+    local_experts: int,
+    capacity: int,
+    swiglu_limit: int,
+    gin_type: int,
+    choice: int,
+) -> JitSpec:
+    """One of the three cooperative schedules, specialized for the NIC transport."""
+    from flashinfer.moe_ep.shims.sm120.cake_mxfp4.cake_jit import (
+        GIN_BACKENDS,
+        gin_backend_name,
+    )
+
+    if world_size not in (4, 8) or world_size * local_experts not in (16, 384):
+        raise ValueError(
+            "SM120 adaptive MegaMoE requires EP4 or EP8 with 16 or 384 experts"
+        )
+    backend = gin_backend_name(gin_type)
+    if choice not in (0, 1, 2):
+        raise ValueError(f"Invalid SM120 adaptive schedule {choice}")
+    bm1, bm2 = ((32, 32), (64, 64), (64, 128))[choice]
+    include, library = _sm120_nccl()
+    # The 384-expert M32 module also contains a small-batch entry point.
+    # Keep it distinct from cached modules that only implement regular M32.
+    suffix = "_swapab" if choice == 0 and world_size * local_experts == 384 else ""
+    return gen_jit_spec(
+        f"megamoe_sm120_adaptive_direct_w{world_size}_e{local_experts}"
+        f"_c{capacity}_l{swiglu_limit}_{backend}_s{choice}{suffix}",
+        [_csrc_dir() / "sm120_adaptive" / "launch.cu"],
+        extra_cuda_cflags=[
+            "-std=c++20",
+            f"-DFLASHINFER_MOE_WORLD={world_size}",
+            f"-DFLASHINFER_MOE_LOCAL={local_experts}",
+            *GIN_BACKENDS[backend][1],
+            f"-DNCCL_GIN_{backend.upper()}_ENABLE=1",
+            "-D_CCCL_ATOMIC_UNSAFE_AUTOMATIC_STORAGE",
+            f"-DFLASHINFER_MOE_SWIGLU_LIMIT={swiglu_limit}",
+            f"-DFLASHINFER_MOE_BM1={bm1}",
+            f"-DFLASHINFER_MOE_BM2={bm2}",
+            f"-DFLASHINFER_MOE_SHARED_BM={64 if choice == 0 else 128}",
+            f"-DFLASHINFER_MOE_ADAPTIVE_CHOICE={choice}",
+            f"-DFLASHINFER_MOE_CAPACITY={capacity}",
+            *sm120a_nvcc_flags,
+        ],
+        extra_ldflags=[str(library), f"-Wl,-rpath,{library.parent}", "-lcuda"],
+        extra_include_paths=[include, jit_env.FLASHINFER_CSRC_DIR],
+        use_fast_math=False,
     )

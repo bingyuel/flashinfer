@@ -104,12 +104,14 @@ class MoEEpTensors:
     recv_count: Optional["torch.Tensor"] = None
     num_tokens_per_expert: Optional["torch.Tensor"] = None
     output: Optional["torch.Tensor"] = None
-    # Largest ``num_tokens`` over the EP ranks for this step, the same on
-    # every rank. ``MoEEpSplitLayer`` passes it to
-    # :meth:`MoEEpCommunication.dispatch` as ``runtime_max_tokens_per_rank``,
-    # which sizes the receive rows and the inner kernel's batch; ``None``
-    # uses ``FleetParams.max_tokens_per_rank``. Fleet/Handle transports and
-    # ``MoEEpMegaLayer`` ignore it.
+    # Upper bound on ``num_tokens`` for this step, identical across EP ranks.
+    # ``MoEEpSplitLayer`` passes it to :meth:`MoEEpCommunication.dispatch`
+    # to size the receive rows and the inner kernel's batch. ``None`` uses
+    # ``FleetParams.max_tokens_per_rank`` there. SM120 Adaptive uses this
+    # integer bound for kernel selection when ``compile_tokens_per_rank`` is
+    # absent. It must fit the selected workspace. With ``NosyncOptions`` it
+    # also avoids the token-count all-reduce. Other MegaMoE backends and
+    # Fleet/Handle transports ignore it.
     runtime_max_tokens_per_rank: Optional[int] = None
     # Shared-expert input when routed activations are already quantized in a
     # different format. BF16 is quantized by the backend; MXFP8 also needs scales.

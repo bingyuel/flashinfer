@@ -1172,6 +1172,27 @@ def gen_all_modules(
             # the NCCL 2.30.7 Device API (headers + library) at build time.
             if cake_sm120_megamoe_available():
                 jit_specs.extend(gen_cake_sm120_megamoe_aot_modules())
+                # Adaptive MegaMoE shares the NCCL transport binding. Package the
+                # 384-expert, 8192-token GDAKI build. Other capacities use JIT.
+                from .jit.megamoe import (
+                    gen_megamoe_sm120_adaptive_gin_module,
+                    gen_megamoe_sm120_adaptive_module,
+                )
+
+                jit_specs.append(gen_megamoe_sm120_adaptive_gin_module())
+                for world in (4, 8):
+                    local_experts = 384 // world
+                    jit_specs.extend(
+                        gen_megamoe_sm120_adaptive_module(
+                            world_size=world,
+                            local_experts=local_experts,
+                            capacity=8192,
+                            swiglu_limit=10,
+                            gin_type=3,
+                            choice=i,
+                        )
+                        for i in range(3)
+                    )
             # SM120 only: the CUTLASS SVDQuant kernel is compiled for sm120a and
             # is not shared with SM121, unlike the modules in the branch below.
             jit_specs.append(gen_gemm_sm120_module_cutlass_nvfp4_svdquant())

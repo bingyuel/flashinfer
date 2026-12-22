@@ -42,6 +42,26 @@ def _group_alive(group: Any) -> bool:
     return True
 
 
+def nccl_comm_pointer(group: Any) -> int:
+    """Get the initialized communicator after checking the Device API version."""
+    backend = group._get_backend(torch.device("cuda"))
+    if not hasattr(backend, "_comm_ptr"):
+        raise RuntimeError("SM120 MegaMoE requires ProcessGroupNCCL with _comm_ptr")
+    if hasattr(backend, "get_runtime_nccl_version"):
+        version = tuple(int(v) for v in backend.get_runtime_nccl_version())
+    else:
+        # Older builds expose only the NCCL version used to compile PyTorch.
+        from ......core.validation.common import _installed_nccl_version
+
+        version = _installed_nccl_version()
+    if version != (2, 30, 7):
+        raise RuntimeError(f"SM120 MegaMoE requires NCCL 2.30.7, found {version}")
+    pointer = int(backend._comm_ptr())
+    if pointer <= 0:
+        raise RuntimeError("ProcessGroupNCCL returned a null communicator pointer")
+    return pointer
+
+
 class TransportSession:
     def __init__(
         self,
@@ -112,6 +132,8 @@ class TransportSession:
                 f"ranks disagree about GIN availability: {[bool(v) for v in gathered_gin]}"
             )
         self.lsa_team_count = int(props[3])
+        self.gin_context_count = int(props[4])
+        self.gin_signal_count = int(props[5])
         peers = torch.zeros(len(names) * world_size, dtype=torch.int64)
         module.transport_session_peer_pointers(self.handle, peers)
         self._peer_pointers = [int(v) for v in peers.tolist()]
@@ -177,4 +199,4 @@ class TransportSession:
         dist.barrier(group=self.group)
 
 
-__all__ = ["TransportSession"]
+__all__ = ["TransportSession", "nccl_comm_pointer"]

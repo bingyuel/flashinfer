@@ -127,17 +127,24 @@ def transform_prequantized_weights(
                 f"{name} must have shape {expected}, got {tuple(tensor.shape)}"
             )
 
-    fc1_weight = interleave_gate_up_8(as_fp4(w13), 2 * intermediate)
-    fc2_weight = as_fp4(w2).contiguous()
-    fc1_scale = interleave_gate_up_8(as_e8m0(w13_scale), 2 * intermediate)
-    fc2_scale = as_e8m0(w2_scale).contiguous()
+    # These are byte permutations. Some PyTorch builds expose the packed
+    # dtypes but lack copy_ for them, including implicit contiguous copies.
+    fc1_weight = interleave_gate_up_8(as_fp4(w13).view(torch.uint8), 2 * intermediate)
+    fc2_weight = as_fp4(w2).view(torch.uint8).contiguous()
+    fc1_scale = interleave_gate_up_8(
+        as_e8m0(w13_scale).view(torch.uint8), 2 * intermediate
+    )
+    fc2_scale = as_e8m0(w2_scale).view(torch.uint8).contiguous()
     fc1_swizzled = stack_byte_tensors(
         [to_blocked(fc1_scale[expert]) for expert in range(local_experts)]
     )
     fc2_swizzled = stack_byte_tensors(
         [to_blocked(fc2_scale[expert]) for expert in range(local_experts)]
     )
-    return (fc1_weight, fc1_swizzled), (fc2_weight, fc2_swizzled)
+    return (
+        (fc1_weight.view(FP4_DTYPE), fc1_swizzled.view(SCALE_DTYPE)),
+        (fc2_weight.view(FP4_DTYPE), fc2_swizzled.view(SCALE_DTYPE)),
+    )
 
 
 __all__ = [

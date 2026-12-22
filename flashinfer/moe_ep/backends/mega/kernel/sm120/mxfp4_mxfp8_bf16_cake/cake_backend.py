@@ -98,7 +98,7 @@ from .cake_config import (
     Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig,
 )
 from .cake_geometry import GeometryError, KernelParams, describe_kernel, kernel_max_rows
-from .cake_session import TransportSession
+from .cake_session import TransportSession, nccl_comm_pointer
 from .cake_staging import stage_inputs, validate_forward_inputs
 from .cake_transport import (
     TRANSPORT_GIN,
@@ -1297,22 +1297,7 @@ class Sm120Mxfp4Mxfp8CakeMegaKernelBackend(MegaKernelBackend):
 
         # Make sure the communicator exists (ProcessGroupNCCL creates it lazily).
         dist.barrier(group=group)
-        backend = group._get_backend(torch.device("cuda"))
-        if not hasattr(backend, "_comm_ptr"):
-            raise RuntimeError(
-                f"{KERNEL_NAME}: the EP process group is not a ProcessGroupNCCL exposing _comm_ptr"
-            )
-        version = tuple(int(v) for v in backend.get_runtime_nccl_version())
-        if version != (2, 30, 7):
-            raise RuntimeError(
-                f"{KERNEL_NAME} requires NCCL 2.30.7, torch loaded {version}"
-            )
-        pointer = int(backend._comm_ptr())
-        if pointer <= 0:
-            raise RuntimeError(
-                f"{KERNEL_NAME}: ProcessGroupNCCL returned a null communicator pointer"
-            )
-        return pointer
+        return nccl_comm_pointer(group)
 
     @staticmethod
     def _encode_descriptor(

@@ -455,6 +455,143 @@ nosync option's correctness checks are in
 design, transports and host-topology caveats are in
 [moe_ep_sm120_nosync.md](../design_docs/moe_ep_sm120_nosync.md).
 
+### Adaptive W4A8 over NCCL GIN
+
+See the [kernel design and MoE benchmarks](../../benchmarks/results/sm120_adaptive_w4a8.md)
+for the execution stages and the EP4 and EP8 comparison.
+
+Select `Sm120_Mxfp4_Mxfp8_Bf16_Adaptive_MegaMoeConfig` explicitly on four or
+eight SM120 GPUs with CUDA 13 and GIN connectivity between ranks. The
+NCCL headers and loaded library must both be 2.30.7. Set `NCCL_HOME` to
+the installation root if needed. Each rank needs one GIN context per
+remote peer and 17 signals. The backend checks these resources at startup.
+
+The supported geometry is hidden size 5120, intermediate size 2304, six
+routes per token and 16 or 384 routed experts. Supply rank-local
+`PrequantizedMoEWeights` with packed MXFP4 weights and one UE8M0 scale
+per 32 channels. For a replicated MXFP8 shared expert, use
+`CakePrequantizedMoEWeightsWithSharedExpert` and set
+`shared_expert="fp8_in_kernel"` on the kernel config. The shared expert
+uses the same activations as the routed experts. Supplying separate
+`shared_hidden_states` or `shared_scales` raises a configuration error.
+
+With the current CUDA device set and the EP process group initialized,
+`bootstrap` describes the group and `inputs` is a `MoEEpTensors` batch.
+Use BF16 hidden states, int64 expert IDs (−1 masks a route) and float32
+routing weights.
+
+```python
+from flashinfer.moe_ep import (
+    FleetParams,
+    MegaConfig,
+    MoEEpLayer,
+    Sm120_Mxfp4_Mxfp8_Bf16_Adaptive_MegaMoeConfig,
+)
+
+layer = MoEEpLayer(
+    bootstrap=bootstrap,
+    fleet_params=FleetParams(
+        num_experts=384, token_hidden_size=5120, max_tokens_per_rank=8192
+    ),
+    weights=weights,
+    backend=MegaConfig(
+        megakernel=Sm120_Mxfp4_Mxfp8_Bf16_Adaptive_MegaMoeConfig(
+            intermediate_size=2304, top_k=6, swiglu_limit=10
+        ),
+        quantize_input=True,
+        preprocess_weights=True,
+    ),
+)
+try:
+    layer.warmup(inputs)
+    output = layer.forward(inputs)
+finally:
+    layer.destroy()
+```
+
+Adaptive launches one cooperative kernel per `compute_staged`. It selects
+the FC1 and FC2 row tiles from a **common token bound** without a global
+routing histogram or a scheduling all-reduce. Pass the same
+`compile_tokens_per_rank` to `stage_inputs` on every rank, or set
+`inputs.runtime_max_tokens_per_rank` for `forward` and staged calls.
+The explicit compile bound takes precedence. With neither hint, Adaptive
+uses the workspace capacity, even for a small batch. For example, to run
+512 tokens per rank in an 8192-token workspace, set
+`inputs.runtime_max_tokens_per_rank = 512` before calling `forward`.
+
+| Experts | Ranks | 32/32 | 64/64 | 64/128 |
+| ---: | ---: | ---: | ---: | ---: |
+| 384 | 8 | 0–224 | 225–512 | ≥513 |
+| 384 | 4 | 0–512 | 513–960 | ≥961 |
+| 16 | 4 or 8 | 0–128 | 129–512 | ≥513 |
+
+For 384 experts without a shared expert, the 32/32 schedule uses a
+small-batch kernel through a common bound of 224 on EP8 or 96 on EP4.
+The queue still uses 32-row tiles. Each rank checks the number of routes
+it received on this call. The limit is six times the local expert count
+for bounds through 32 and eight times that count for larger bounds.
+Within that limit, FC1 and FC2 use SwapAB for tiles with at most 16 valid
+rows. A busier rank or a longer tile uses the regular M32 computation.
+These local decisions can change on graph replay. The
+[small-batch design](../../benchmarks/results/sm120_adaptive_w4a8.md#small-batches-and-swapab)
+describes the two levels of selection.
+
+The 64/64 schedule on EP8 and the 64/128 schedule on both group sizes
+compress remote BF16 returns losslessly. Blocks whose exponent range
+does not fit retain their raw bits. The compressed paths for 384 experts
+order dispatch by expert and send smaller packets as rows become ready.
+
+Choose the smallest capacity that covers the workload. The symmetric window
+and scratch reserve space for worst-case routing, including overflow data.
+For 384 experts at capacity 8192, the largest window and scratch across
+the three schedules plus counters, staging and output buffers total about
+3.33 GiB per rank on EP4 and 5.96 GiB on EP8. These are requested sizes
+for one workspace, excluding weights, runtime overhead and allocator padding.
+
+On an RTX PRO 6000 Blackwell Server Edition host with NCCL 2.30.7, the
+driver reported an increase of 3456 MiB per rank on EP4 and 6146 MiB on
+EP8 for this configuration. We initialized and released one workspace
+before taking the baseline, synchronized and emptied the allocator cache
+before each free-memory reading, and loaded no weights. A second owner
+added no device memory. Releasing the first owner kept the allocation
+live and releasing the last restored the baseline on every rank.
+
+Acquire workspaces collectively, even on a pool hit. Ranks check the
+configuration and allocation identity before reusing a registered window.
+Serialize access to pooled workspaces. Each rank can stage a different number
+of rows, including zero. Keep the kernel revision, capacity and bound
+identical on all ranks. The bound determines exchange strides and must
+cover the largest local batch without exceeding capacity. The kernel
+does not check agreement across ranks at launch. Warm up before capture
+and capture a separate CUDA graph per bound. Replay can change expert IDs
+and routing weights at fixed input shapes and addresses. It retains the
+captured schedule even for skewed or masked routes. Destroy layers
+collectively before tearing down the process group.
+
+For small batches without a shared expert, pass
+`nosync=NosyncOptions()` to `MoEEpLayer` to opt into NoSync. With Adaptive,
+NoSync defaults to `transport="nic"` and shares the packed weights. Use
+distinct active expert IDs within each token. Set the same row bound on
+every rank for uneven inputs. By default the bound must be at most 224
+and `bound * EP * top_k / num_experts` must be at most 128 for NoSync.
+NoSync applies the route weights after FC2, so rounding can differ.
+Adaptive alone never switches to NoSync. When this optional wrapper
+receives neither bound, it still needs a token-count MAX all-reduce for
+eager calls and assumes equally padded rows during capture. Either common
+bound avoids that reduction.
+
+Run the regular tests and the larger 65,536-token reference check on
+each supported group size with sufficient GPU memory.
+
+```bash
+for ep in 4 8; do
+    NPROC_MULTIRANK=$ep bash tests/moe_ep/run_tests.sh mega_sm120_adaptive
+    FLASHINFER_TEST_MEGAMOE_SM120_NIC=1 torchrun --standalone --nproc_per_node=$ep \
+        -m pytest --full -q tests/moe_ep/test_moe_ep_sm120_w4a8_adaptive_mega.py \
+        -k test_prefill_384_experts
+done
+```
+
 ## Prims-TS decode dtypes
 
 Keep storage (`q_dtype`, `k_dtype`, `v_dtype`) separate from MMA precision

@@ -149,9 +149,12 @@ def shared_fp4(
     transformed: Any, kernel_name: str | None
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """The packed E2M1 ``w13`` / ``w2`` inside the transformed weights of the backend named
-    ``kernel_name`` when that backend keeps them in this kernel's layout (cake, cutedsl),
+    ``kernel_name`` when that backend keeps them in this kernel's layout (adaptive, cake, cutedsl),
     else ``None``."""
-    if kernel_name == "sm120_mxfp4_mxfp8_bf16_cake":
+    if kernel_name in (
+        "sm120_mxfp4_mxfp8_bf16_cake",
+        "sm120_mxfp4_mxfp8_bf16_adaptive",
+    ):
         w13 = getattr(transformed, "w1_fp4", None)
         w2 = getattr(transformed, "w2_fp4", None)
     elif kernel_name == "sm120_mxfp4_mxfp8_bf16_cutedsl":

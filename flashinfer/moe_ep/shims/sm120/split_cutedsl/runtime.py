@@ -20,6 +20,7 @@ from flashinfer.moe_ep.shims.sm120.split_cutedsl.comm import (
 )
 from flashinfer.moe_ep.shims.sm120.split_cutedsl.staging import ACTIVATION_DTYPE
 from flashinfer.moe_ep.shims.sm120.split_cutedsl.weights import (
+    FP4_DTYPE,
     SCALE_DTYPE,
     TransformedWeights,
     ceil_div,
@@ -278,7 +279,14 @@ class MegaMoESm120W4A8Frontend:
     ):
         import cutlass.torch as cutlass_torch
 
-        result = cutlass_torch.from_dlpack(tensor, assumed_align=assumed_align)
+        # Older PyTorch builds cannot export these formats through DLPack.
+        # TVM FFI preserves the packed dtype and shares the same storage.
+        source = tensor
+        if tensor.dtype in (FP4_DTYPE, SCALE_DTYPE, ACTIVATION_DTYPE):
+            import tvm_ffi
+
+            source = tvm_ffi.from_dlpack(tensor)
+        result = cutlass_torch.from_dlpack(source, assumed_align=assumed_align)
         if static_layout:
             return result
         return result.mark_layout_dynamic(

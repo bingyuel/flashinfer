@@ -5,11 +5,10 @@ deployment configures, exactly as without the option, and next to it the SM120 M
 nosync MegaMoE kernel (``sm120_mxfp4_mxfp8_bf16_nosync``). A call whose tokens per rank stay
 within ``NosyncOptions.max_tokens_per_rank`` and whose routes average at most
 ``NosyncOptions.max_tokens_per_expert`` tokens per expert runs the nosync kernel; every other call
-runs the configured layer. The option needs pre-quantized MXFP4 weights, the input of the
-cake and cutedsl SM120 MegaMoE backends, whose packed FP4 tensors it shares. Where the nosync
-kernel cannot run (not compute capability 12.0, weights that are not MXFP4 such as the BF16
-weights of a ``SplitConfig`` layer, a cake layer with its in-kernel shared expert, an unsupported
-geometry), the option does nothing and every call runs the configured layer.
+runs the configured layer. The option needs pre-quantized MXFP4 weights and shares the
+packed FP4 tensors with the adaptive, cake and cutedsl SM120 MegaMoE backends. The
+configured layer handles every call on unsupported devices or geometries, with other
+weight formats, or with an in-kernel shared expert.
 """
 
 from __future__ import annotations
@@ -59,14 +58,15 @@ class NosyncOptions:
     (:class:`~flashinfer.moe_ep.Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig`); ``transport``
     ``None`` (default) takes the per-pair table the configured cake backend resolved
     (``transport_table``, including ``"auto"`` / ``"tuned"``), so both kernels move data
-    between each pair of ranks the same way; ``"p2p"`` with any other backend. The cake table
+    between each pair of ranks the same way. Adaptive defaults to ``"nic"`` to match its
+    all-GIN transport. Other backends default to ``"p2p"``. The cake table
     is resolved with the layer's default workspace, so the nosync kernel is then built at
     :meth:`MoEEpNosyncLayer.warmup` or the first call: configure the default workspace
     (``create_workspace``) before either. ``top_k`` and
     ``swiglu_limit`` (``inf`` for unclamped SwiGLU) default to the configured backend's when it
-    is the cake or cutedsl SM120 MXFP4 backend; set them for any other backend. ``activation`` is
-    the nosync kernel's activation format, ``"mxfp8"`` (default) or ``"mxfp4"`` (W4A4); the
-    configured backend's large calls keep their own.
+    is the adaptive, cake or cutedsl SM120 MXFP4 backend. Set both for other backends.
+    ``activation`` sets the nosync kernel's activation format to ``"mxfp8"`` (default) or
+    ``"mxfp4"`` (W4A4). The configured backend's large calls keep their own format.
     """
 
     max_tokens_per_rank: int = 224
@@ -107,7 +107,7 @@ def _configured_quantize_input(base: nn.Module, backend: Any) -> bool:
 def _configured_swiglu_limit(backend: Any) -> float | None:
     kernel = getattr(backend, "megakernel", None)
     name = getattr(kernel, "kernel_name", None)
-    if name == "sm120_mxfp4_mxfp8_bf16_cake":
+    if name in ("sm120_mxfp4_mxfp8_bf16_cake", "sm120_mxfp4_mxfp8_bf16_adaptive"):
         return float(kernel.swiglu_limit) if kernel.swiglu_limit else math.inf
     if name == "sm120_mxfp4_mxfp8_bf16_cutedsl":
         limit = kernel.gate_up_clamp
@@ -120,11 +120,13 @@ def _configured_swiglu_limit(backend: Any) -> float | None:
 class MoEEpNosyncLayer(nn.Module):
     """The configured layer (``base``) plus the nosync kernel for small calls.
 
-    Every rank must take the same kernel for a call. The layer decides by the call's token
-    bound: ``compile_tokens_per_rank`` of :meth:`stage_inputs` when given, the call's own token
-    count during CUDA graph capture (a captured bucket holds the same padded count on every
-    rank), and otherwise the largest token count of any rank (one all-reduce and a host
-    synchronization). Attributes the layer does not define come from ``base``.
+    Every rank must take the same kernel for a call. The layer uses the common
+    ``compile_tokens_per_rank`` of :meth:`stage_inputs` when given. Adaptive also accepts
+    ``t.runtime_max_tokens_per_rank`` when the compile bound is absent. Either bound
+    avoids the token-count all-reduce. Without a bound, the layer uses the largest count on
+    any rank (one all-reduce and a host synchronization) or, during CUDA graph capture,
+    the same padded count on every rank. Adaptive reuses this count for kernel selection.
+    Attributes the layer does not define come from ``base``.
 
     When the nosync kernel follows the cake table, it is built (collectively) at :meth:`warmup`
     or the first call, after the default workspace is configured; call :meth:`warmup` on every
@@ -146,6 +148,7 @@ class MoEEpNosyncLayer(nn.Module):
         self.last_call_nosync = False
         self._group = bootstrap_comm_group(bootstrap)
         self._world = bootstrap.world_size
+        self._adaptive_capacity: int | None = None
         self._staged: Optional[nn.Module] = None
         # the nosync layer's arguments while it waits for the cake table (built by _ensure_nosync)
         self._pending: Optional[tuple[Any, ...]] = None
@@ -231,14 +234,19 @@ class MoEEpNosyncLayer(nn.Module):
         intermediate = weights.w13.shape[1] // 2
         hidden = fleet_params.token_hidden_size
         kernel_name = _configured(backend, "kernel_name")
+        if kernel_name == "sm120_mxfp4_mxfp8_bf16_adaptive":
+            self._adaptive_capacity = fleet_params.max_tokens_per_rank
         follow_cake = (
             options.transport is None and kernel_name == "sm120_mxfp4_mxfp8_bf16_cake"
         )
+        transport = options.transport
+        if transport is None:
+            transport = "nic" if self._adaptive_capacity is not None else "p2p"
         config = Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig(
             intermediate_size=intermediate,
             top_k=top_k,
             swiglu_limit=limit,
-            transport="p2p" if options.transport is None else options.transport,
+            transport=transport,
             tokens_per_item=options.tokens_per_item,
             activation=options.activation,
         )
@@ -332,10 +340,26 @@ class MoEEpNosyncLayer(nn.Module):
         except AttributeError:
             return getattr(self._modules["base"], name)
 
-    def _uses_nosync(self, rows: int, bound: int | None) -> bool:
+    def _select_nosync(
+        self, t: "MoEEpTensors", compile_tokens_per_rank: int | None, workspace: Any
+    ) -> tuple[bool, int | None]:
+        """Choose a kernel and pass the common bound through to Adaptive."""
         self._ensure_nosync()
         if self.nosync is None:
-            return False
+            return False, compile_tokens_per_rank
+        rows = t.num_tokens
+        bound = compile_tokens_per_rank
+        if self._adaptive_capacity is not None:
+            from ..backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_adaptive.config import (
+                token_bound,
+                validate_shared_inputs,
+            )
+
+            validate_shared_inputs(t)
+            capacity = getattr(
+                workspace, "max_tokens_per_rank", self._adaptive_capacity
+            )
+            bound = token_bound(t, compile_tokens_per_rank, capacity)
         if bound is None:
             bound = rows
             if self._world > 1 and not torch.cuda.is_current_stream_capturing():
@@ -344,15 +368,21 @@ class MoEEpNosyncLayer(nn.Module):
                     largest, op=torch.distributed.ReduceOp.MAX, group=self._group
                 )
                 bound = int(largest.item())
-        return bound <= self._limit
+        if self._adaptive_capacity is not None:
+            compile_tokens_per_rank = bound
+        return bound <= self._limit, compile_tokens_per_rank
 
     def forward(self, t: "MoEEpTensors", **kwargs: Any) -> torch.Tensor:
         """``base.forward`` for large calls; the nosync kernel for small ones (``kwargs`` of
         ``base.forward`` that select its workspaces or graph state do not apply there)."""
-        self.last_call_nosync = self._uses_nosync(t.num_tokens, None)
+        self.last_call_nosync, bound = self._select_nosync(
+            t, None, kwargs.get("workspace")
+        )
         if self.last_call_nosync:
             view = bool(kwargs.get("return_workspace_view", False))
             return self.nosync.forward(t, return_workspace_view=view)
+        if bound is not None and t.runtime_max_tokens_per_rank is None:
+            t = dataclasses.replace(t, runtime_max_tokens_per_rank=bound)
         return self.base.forward(t, **kwargs)
 
     def stage_inputs(
@@ -362,14 +392,18 @@ class MoEEpNosyncLayer(nn.Module):
         compile_tokens_per_rank: int | None = None,
         **kwargs: Any,
     ) -> None:
-        self.last_call_nosync = self._uses_nosync(t.num_tokens, compile_tokens_per_rank)
-        self._staged = self.nosync if self.last_call_nosync else self.base
-        if self.last_call_nosync:
+        use_nosync, compile_tokens_per_rank = self._select_nosync(
+            t, compile_tokens_per_rank, kwargs.get("workspace")
+        )
+        if use_nosync:
             self.nosync.stage_inputs(t, compile_tokens_per_rank=compile_tokens_per_rank)
         else:
             self.base.stage_inputs(
                 t, compile_tokens_per_rank=compile_tokens_per_rank, **kwargs
             )
+        # A rejected restage must leave the previous kernel and its inputs paired.
+        self._staged = self.nosync if use_nosync else self.base
+        self.last_call_nosync = use_nosync
 
     def compute_staged(self, *, output: torch.Tensor | None) -> torch.Tensor:
         if self._staged is None:

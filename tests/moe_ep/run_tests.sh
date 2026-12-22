@@ -12,6 +12,7 @@
 #   bash tests/moe_ep/run_tests.sh mega_sm90_mxfp4 # 4-GPU Hopper MXFP4 accuracy
 #   bash tests/moe_ep/run_tests.sh mega_sm90_nvfp4 # 4-GPU Hopper NVFP4 accuracy + graph replay
 #   bash tests/moe_ep/run_tests.sh mega_sm90_int4 # 4-GPU Hopper INT4 accuracy + graph replay
+#   bash tests/moe_ep/run_tests.sh mega_sm120_adaptive # 4/8-GPU SM120 adaptive W4A8 over NCCL GIN
 #   bash tests/moe_ep/run_tests.sh mega_sm120_cake # 4/8-GPU Blackwell-consumer sm120_mxfp4_mxfp8_bf16_cake (NCCL LSA + GIN)
 #   bash tests/moe_ep/run_tests.sh mega_sm107    # Rubin EP2/4/8 (NPROC_MULTIRANK, default 4), all three formats
 #   bash tests/moe_ep/run_tests.sh qualify_sm107 # strict Rubin host/single/multirank suite; rejects skips
@@ -38,6 +39,7 @@
 #   - multirank/smoke/correctness: nccl.ep importable (built by the install above)
 #   - multirank/smoke/correctness: >=4 GPUs
 #   - mega: Blackwell (sm_100+), nvshmem, deep_gemm, triton
+#   - mega_sm120_adaptive: 4 or 8 sm_120 GPUs (NPROC_MULTIRANK), NCCL 2.30.7, GIN-capable NICs, CUDA 13 nvcc
 #   - mega_sm120_cake: >=4 sm_120 GPUs (NPROC_CAKE_SM120), NCCL 2.30.7 with the
 #     Device API (NCCL_HOME or the nvidia-nccl-cu13==2.30.7 wheel), CUDA 13 nvcc
 #   - bf16-rank-major: eight SM100 or SM107 GPUs in one NVLink
@@ -520,6 +522,17 @@ run_mega_sm120() {
     --gpu-resources-mode multi -m "gpu_resources and arch_sm120"
 }
 
+run_mega_sm120_adaptive() {
+  if [[ "${NPROC_MULTIRANK}" != 4 && "${NPROC_MULTIRANK}" != 8 ]]; then
+    echo "SM120 adaptive MegaMoE requires NPROC_MULTIRANK=4 or 8" >&2
+    return 1
+  fi
+  local test_file=tests/moe_ep/test_moe_ep_sm120_w4a8_adaptive_mega.py
+  "${PY}" -m pytest "${MOE_EP_PYTEST_FLAGS[@]}" "${test_file}" -v --gpu-resources-mode single || return 1
+  FLASHINFER_TEST_MEGAMOE_SM120_NIC=1 "${TORCHRUN}" --standalone --nproc_per_node="${NPROC_MULTIRANK}" -m pytest \
+    "${MOE_EP_PYTEST_FLAGS[@]}" "${test_file}" -v -rs --gpu-resources-mode multi
+}
+
 # 4- or 8-GPU Blackwell-consumer sm120_mxfp4_mxfp8_bf16_cake persistent
 # MegaMoE (hybrid LSA + GIN transport, requires NCCL 2.30.7 with the device
 # API). Own torchrun pytest processes: each layer opens a transport session on
@@ -651,6 +664,7 @@ case "${1:-all}" in
   split_path_correctness_ht) run_section "split_path_correctness_ht (4 GPU)" run_split_path_correctness_ht; print_summary ;;
   mega) run_section "mega multirank (Blackwell)" run_mega; print_summary ;;
   bf16-rank-major) run_section "BF16 rank-major GPU regression (8 SM100/SM107 GPUs)" run_bf16_rank_major; print_summary ;;
+  mega_sm120_adaptive) run_section "SM120 adaptive W4A8 (NCCL GIN)" run_mega_sm120_adaptive; print_summary ;;
   mega_sm120_cake) run_section "sm120_mxfp4_mxfp8_bf16_cake mega multirank (Blackwell-consumer, NCCL LSA + GIN)" run_mega_sm120_cake; print_summary ;;
   mega_sm90) run_section "sm90 pull FP8 + BF16 mega multirank (Hopper)" run_mega_sm90; print_summary ;;
   mega_sm90_nvfp4) run_section "sm90_fp8_nvfp4_bf16_pull_cutedsl mega multirank (Hopper)" run_mega_sm90_nvfp4; print_summary ;;
@@ -664,7 +678,7 @@ case "${1:-all}" in
   ft) run_section "fault tolerance (4 GPU)" run_ft; print_summary ;;
   all) run_all ;;
   *)
-    echo "Usage: $0 [unit|oracle|oracle_sm90|oracle_sm90_mxfp4|oracle_sm90_int4|oracle_sm107|qualify_sm107|qualify_bi|multirank|comm|sm90_push|sm90_bf16_push_cake|split_path_correctness_bf16|split_path_correctness_nvfp4|split_path_correctness_ht|mega|bf16-rank-major|mega_sm90|mega_sm90_mxfp4|mega_sm90_nvfp4|mega_sm90_int4|mega_sm120|mega_sm120_cake|mega_sm107|smoke|ft|all]" >&2
+    echo "Usage: $0 [unit|oracle|oracle_sm90|oracle_sm90_mxfp4|oracle_sm90_int4|oracle_sm107|qualify_sm107|qualify_bi|multirank|comm|sm90_push|sm90_bf16_push_cake|split_path_correctness_bf16|split_path_correctness_nvfp4|split_path_correctness_ht|mega|bf16-rank-major|mega_sm90|mega_sm90_mxfp4|mega_sm90_nvfp4|mega_sm90_int4|mega_sm120|mega_sm120_adaptive|mega_sm120_cake|mega_sm107|smoke|ft|all]" >&2
     exit 1
     ;;
 esac

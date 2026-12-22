@@ -10,8 +10,11 @@ from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cutedsl impor
     Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
 )
 from flashinfer.moe_ep.shims.sm120.split_cutedsl.weights import (
+    FP4_DTYPE,
+    SCALE_DTYPE,
     interleave_gate_up_8,
     to_blocked,
+    transform_prequantized_weights,
 )
 
 
@@ -37,6 +40,31 @@ def test_scale_swizzle_preserves_all_bytes() -> None:
     blocked = to_blocked(scale)
     assert blocked.numel() == scale.numel()
     assert torch.equal(torch.sort(blocked).values, torch.sort(scale.flatten()).values)
+
+
+def test_prequantized_weight_layout_preserves_packed_bytes() -> None:
+    # A strided down projection and unaligned scale planes both require copies.
+    hidden, intermediate = 96, 64
+    w13 = torch.randint(256, (2, 128, 48), dtype=torch.uint8)
+    w2 = torch.randint(256, (2, 96, 64), dtype=torch.uint8)[:, :, ::2]
+    s13 = torch.randint(256, (2, 128, 3), dtype=torch.uint8)
+    s2 = torch.randint(256, (2, 96, 2), dtype=torch.uint8)
+    (up, up_scale), (down, down_scale) = transform_prequantized_weights(
+        w13.view(FP4_DTYPE),
+        w2.view(FP4_DTYPE),
+        s13.view(SCALE_DTYPE),
+        s2.view(SCALE_DTYPE),
+        hidden=hidden,
+        intermediate=intermediate,
+    )
+    assert up.dtype == down.dtype == FP4_DTYPE
+    assert up_scale.dtype == down_scale.dtype == SCALE_DTYPE
+    order = torch.arange(128).view(2, 8, 8).transpose(0, 1).flatten()
+    assert torch.equal(up.view(torch.uint8), w13[:, order])
+    assert down.is_contiguous() and torch.equal(down.view(torch.uint8), w2)
+    for actual, raw in ((up_scale, s13[:, order]), (down_scale, s2)):
+        expected = torch.stack([to_blocked(scale) for scale in raw])
+        assert torch.equal(actual.view(torch.uint8), expected)
 
 
 def test_workspace_pool_key_covers_geometry(monkeypatch) -> None:
