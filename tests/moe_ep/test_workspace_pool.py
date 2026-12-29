@@ -57,6 +57,26 @@ def test_acquire_shares_and_release_refcounts():
     assert wp.pooled_workspace_count() == 0
 
 
+def test_collective_workspace_releases_the_returned_handle():
+    wp = _pool()
+
+    def acquire():
+        return wp.acquire_collective_workspace(
+            ("single",), object, signature=(), world_size=1, process_group=None
+        )
+
+    first = acquire()
+    second = acquire()
+    assert first is second
+    assert wp.pooled_workspace_refcount(first) == 2
+    assert not wp.release_workspace(first)
+    assert wp.release_workspace(second)
+    assert wp.pooled_workspace_count() == 0
+    replacement = acquire()
+    assert replacement is not first
+    assert wp.release_workspace(replacement)
+
+
 def test_distinct_keys_do_not_share():
     wp = _pool()
     a = wp.acquire_workspace(("k1",), mock.MagicMock)
