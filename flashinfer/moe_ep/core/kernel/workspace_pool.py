@@ -83,15 +83,15 @@ def pooled_workspace_key_refcount(key: Tuple) -> int:
     return entry.refcount if entry is not None else 0
 
 
-def acquire_workspace_group(
+def acquire_collective_workspace(
     key: Tuple,
-    allocate: Callable[[], tuple[Any, ...]],
+    allocate: Callable[[], Any],
     *,
     signature: Any,
     world_size: int,
     process_group: Any,
-) -> tuple[Any, ...]:
-    """Check the collective allocation order and acquire one reference per handle."""
+) -> Any:
+    """Agree on ownership and allocation identity before a collective pool lookup."""
     entry = _POOL.get(key)
     allocation_id = entry.allocation_id if entry is not None else None
     if world_size > 1:
@@ -113,7 +113,25 @@ def acquire_workspace_group(
         if entry is None:
             allocation_id = peers[0][1]
 
-    workspaces = acquire_workspace(key, allocate, allocation_id=allocation_id)
+    return acquire_workspace(key, allocate, allocation_id=allocation_id)
+
+
+def acquire_workspace_group(
+    key: Tuple,
+    allocate: Callable[[], tuple[Any, ...]],
+    *,
+    signature: Any,
+    world_size: int,
+    process_group: Any,
+) -> tuple[Any, ...]:
+    """Check the collective allocation order and acquire one reference per handle."""
+    workspaces = acquire_collective_workspace(
+        key,
+        allocate,
+        signature=signature,
+        world_size=world_size,
+        process_group=process_group,
+    )
     for _ in workspaces[1:]:
         acquire_workspace(key, allocate)
     return workspaces
